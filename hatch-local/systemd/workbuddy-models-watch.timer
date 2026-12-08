@@ -1,0 +1,11 @@
+[Unit]
+Description=Run the WorkBuddy model catalog watchdog every 5 minutes
+
+[Timer]
+OnBootSec=3min
+OnUnitActiveSec=5min
+AccuracySec=30s
+Unit=workbuddy-models-watch.service
+
+[Install]
+WantedBy=timers.target

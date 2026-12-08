@@ -1,0 +1,10 @@
+[Unit]
+Description=WorkBuddy global model catalog watchdog (clears the 5-minute negative cache)
+After=network-online.target workbuddy-7863.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/home/hatch/workspace/deploy/scripts/workbuddy_models_watch.sh
+Nice=10
+TimeoutStartSec=180

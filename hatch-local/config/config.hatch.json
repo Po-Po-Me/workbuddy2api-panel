@@ -1,0 +1,188 @@
+{
+  "admin": {
+    "audit_enabled": false,
+    "audit_file": "./data/admin_audit.log",
+    "enabled": false
+  },
+  "alerting": {
+    "breaker_threshold": 0,
+    "clear_ticks": 2,
+    "enabled": false,
+    "for_ticks": 2,
+    "interval_seconds": 30,
+    "min_healthy_cn": 1,
+    "min_healthy_global": 0,
+    "recover_healthy": 1,
+    "secret": "",
+    "send_resolve": false,
+    "startup_grace_seconds": 30,
+    "timeout_seconds": 5,
+    "webhook_url": ""
+  },
+  "api_key": "CHANGE_ME_wb2api_key",
+  "auth_dir": "./auths",
+  "budget": {
+    "burst_credit_limit": 0,
+    "cache_low_rate": 0,
+    "daily_credit_limit": 0
+  },
+  "cn": {
+    "billing_base": "",
+    "chat_base": ""
+  },
+  "cooldown": {
+    "soft_rate": "600s",
+    "soft_rate_max": "2h"
+  },
+  "features": {
+    "busy_retry": true,
+    "busy_wait_seconds": 60,
+    "embeddings_enabled": false,
+    "login_bind_proxy": true,
+    "sanitize_blacklist_fingerprints": true,
+    "sanitize_brand_scope": "all",
+    "three_d_enabled": false
+  },
+  "global": {
+    "billing_base": "",
+    "chat_base": "",
+    "enabled": true
+  },
+  "listen": "127.0.0.1:7863",
+  "logging": {
+    "request_archive_context": true,
+    "request_archive_enabled": true,
+    "request_archive_max_mb": 100,
+    "request_client_info": true,
+    "request_retention_days": 7
+  },
+  "metrics": {
+    "enabled": false
+  },
+  "models": {
+    "aliases": [],
+    "allowed": [],
+    "bare_realm": "",
+    "hidden": []
+  },
+  "panel": {
+    "package_detail_limit": 5,
+    "poll_interval_sec": 0
+  },
+  "pool": {
+    "account_priority": null,
+    "account_share": null,
+    "balance_window": "1h",
+    "breaker_cooldown": "30m",
+    "breaker_cooldown_max": "6h",
+    "breaker_threshold": 3,
+    "cost_explore_interval": "30m",
+    "credit_floor": 0,
+    "credit_floor_max_rate": 0,
+    "degrade_cooldown": "10m",
+    "degrade_cooldown_max": "2h",
+    "degrade_threshold": 5,
+    "expiring_soon": "168h",
+    "idle_weight_max": 5,
+    "idle_weight_per_hour": 0.5,
+    "max_in_flight": 1,
+    "max_in_flight_global": 2,
+    "model_fallback": null,
+    "prefer_expiring": true,
+    "reserve_credits": 10
+  },
+  "prompt": {
+    "file": "",
+    "keep_recent_rounds": 0,
+    "mode": "passthrough"
+  },
+  "schedule": {
+    "account_spread_min_gap_seconds": 0,
+    "account_spread_minutes": 0,
+    "activity_enabled": true,
+    "activity_hours": [
+      10
+    ],
+    "balance_refresh_enabled": true,
+    "balance_refresh_jitter_permill": 0,
+    "balance_refresh_minutes": 5,
+    "checkin_enabled": true,
+    "checkin_hours": [
+      9,
+      21
+    ],
+    "growth_concurrency": 1,
+    "growth_enabled": true,
+    "growth_hours": [
+      11
+    ],
+    "include_disabled_in_tasks": false,
+    "jitter_minutes": 0,
+    "keepalive_enabled": true,
+    "keepalive_hours": [
+      22
+    ],
+    "keepalive_refresh_window": "168h",
+    "makeup_cards_per_round": 0,
+    "task_sweep_enabled": true,
+    "task_sweep_jitter_permill": 0,
+    "task_sweep_minutes": 15,
+    "travel_enabled": true,
+    "travel_hours": [
+      9,
+      21
+    ],
+    "web_activity_enabled": false
+  },
+  "security": {
+    "ip_blacklist": []
+  },
+  "server": {
+    "read_timeout": "300s",
+    "shutdown_timeout": "30s"
+  },
+  "session_sticky": {
+    "enabled": true,
+    "gc_interval": "5m",
+    "ttl": "30m"
+  },
+  "state_file": "./data/state.json",
+  "thinking": {
+    "client_priority": true,
+    "default_effort": "max",
+    "enabled": true,
+    "override_scope": "level"
+  },
+  "update": {
+    "auto_enabled": false,
+    "auto_time": "04:00",
+    "proxy_from_env": false
+  },
+  "upstash": {
+    "token": "",
+    "url": ""
+  },
+  "upstream": {
+    "cli_version": "",
+    "client_name": "",
+    "client_version": "",
+    "conn_pool_idle_seconds": 300,
+    "conn_pool_max_identities": 512,
+    "conn_pool_per_credential": true,
+    "device_token": "",
+    "device_token_file": "",
+    "dump_dir": "",
+    "dump_max_bytes": 0,
+    "header_timeout_seconds": 120,
+    "idle_timeout_seconds": 300,
+    "passthrough_ip": false,
+    "restriction_hold_seconds": 1800,
+    "timeout_seconds": 120,
+    "tls_fingerprint": "node",
+    "user_agent": ""
+  },
+  "watchdog": {
+    "enabled": false,
+    "interval_seconds": 3600
+  }
+}

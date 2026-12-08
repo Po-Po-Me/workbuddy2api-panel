@@ -1,0 +1,20 @@
+[Unit]
+Description=workbuddy2api-panel (Hatch local)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# 出口代理凭据不进 unit、不进仓库：写到 EnvironmentFile（chmod 600）里，
+# 内容至少包含 HTTP_PROXY / HTTPS_PROXY / ALL_PROXY / NO_PROXY（大写与小写都要）。
+EnvironmentFile=/etc/workbuddy-7863/env
+Environment=HOME=/home/hatch
+WorkingDirectory=/home/hatch
+ExecStart=/home/hatch/workspace/deploy/scripts/start_workbuddy.sh
+Restart=always
+RestartSec=10
+KillSignal=SIGTERM
+TimeoutStopSec=30
+
+[Install]
+WantedBy=multi-user.target

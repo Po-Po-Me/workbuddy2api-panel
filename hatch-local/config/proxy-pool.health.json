@@ -1,0 +1,20 @@
+{
+  "health": {
+    "url": "http://connectivitycheck.gstatic.com/generate_204",
+    "interval_seconds": 30,
+    "timeout_seconds": 15,
+    "failure_threshold": 5,
+    "success_threshold": 2
+  },
+  "realms": {
+    "cn": {
+      "mode": "fixed",
+      "proxy_id": "6aa5918d1ed96cc7c3ea8081a9e2190f"
+    },
+    "global": {
+      "mode": "fixed",
+      "proxy_id": "6aa5918d1ed96cc7c3ea8081a9e2190f"
+    }
+  },
+  "_note": "健康检查口径。凭据不进仓：节点 URL 由 start_workbuddy.sh 从 $HTTPS_PROXY 注入。"
+}
