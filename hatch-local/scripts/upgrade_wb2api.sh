@@ -6,8 +6,8 @@
 # 且 refresh 失败会被判成「token 已确认失效」→ 账号被禁用。所以升级是必需动作，不是可选动作。
 #
 # 用法：
-#   bash upgrade_wb2api.sh v2026.12.6.812
-#   DIR=~/panel bash upgrade_wb2api.sh v2026.12.6.812 --dry-run
+#   bash upgrade_wb2api.sh v2026.12.16.1225
+#   DIR=~/panel bash upgrade_wb2api.sh v2026.12.16.1225 --dry-run
 set -euo pipefail
 
 DIR="${DIR:-/home/hatch/workspace/projects/workbuddy2api-panel}"
@@ -16,7 +16,7 @@ REPO="misakano7545/workbuddy2api-panel"
 TAG="${1:-}"
 DRY=0
 [ "${2:-}" = "--dry-run" ] && DRY=1
-[ -n "$TAG" ] || { echo "用法：$0 <tag，如 v2026.12.6.812> [--dry-run]"; exit 2; }
+[ -n "$TAG" ] || { echo "用法：$0 <tag，如 v2026.12.16.1225> [--dry-run]"; exit 2; }
 [ -f "$DIR/config.json" ] || { echo "[FAIL] 找不到 $DIR/config.json"; exit 2; }
 
 ASSET="wb2api-panel-${TAG#v}-linux-amd64.zip"

@@ -35,7 +35,7 @@ install -m 644 systemd/workbuddy-7863.service systemd/workbuddy-models-watch.* /
 systemctl daemon-reload
 
 # 3) 首次取二进制 + 配置
-bash /home/hatch/workspace/deploy/scripts/upgrade_wb2api.sh v2026.12.6.812
+bash /home/hatch/workspace/deploy/scripts/upgrade_wb2api.sh v2026.12.16.1225
 python3 - <<'PY'
 import json,shutil
 c=json.load(open('/home/hatch/workspace/projects/workbuddy2api-panel/config.json'))

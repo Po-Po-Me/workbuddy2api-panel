@@ -22,7 +22,7 @@ TLS 永远握不上 → Go 的 10s `TLSHandshakeTimeout` 抛错。不是偶发�
 | 新版 `POST /panel/api/login/start` | 回显 `"proxy":"代理 <EGRESS_PROXY>"` |
 
 **修法**：升级到 **≥ v2026.12.6.750**（`features.login_bind_proxy` 默认 true，登录与刷新都走代理出口并绑定该号）；
-本机钉 **v2026.12.6.812**。用 `scripts/upgrade_wb2api.sh` 升级，脚本会顺手把配置加固项打上。
+本机钉 **v2026.12.16.1225**。用 `scripts/upgrade_wb2api.sh` 升级，脚本会顺手把配置加固项打上。
 
 **连带影响（重要）**：refresh 走不通时，面板把「刷新失败」判成「token 已确认失效」→ 直接禁用账号。所以旧版在
 这类机器上会**一边报网络错、一边把好号逐个踢掉**。
@@ -55,7 +55,7 @@ TLS 永远握不上 → Go 的 10s `TLSHandshakeTimeout` 抛错。不是偶发�
 
 | 项 | 值 | 为什么 |
 | :--- | :--- | :--- |
-| 版本 | v2026.12.6.812 | 登录走代理 + 连坐保护 + 每凭据连接池 |
+| 版本 | v2026.12.16.1225 | 登录走代理 + 连坐保护 + 每凭据连接池 |
 | `features.login_bind_proxy` | true | 见 §1 |
 | `upstream.restriction_hold_seconds` | 1800 | 见 §4 |
 | `upstream.conn_pool_per_credential` | true | 多号并发不串连接 |
