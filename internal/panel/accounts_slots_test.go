@@ -30,7 +30,8 @@ if (s < 0 || e < 0) throw new Error('renderAccounts block not found');
 const stubs = {
   document: { activeElement: null },
   lastAccountsList: [], accRealmFilter: 'all',
-  accGroupFilter: '', lastVisibleAccounts: [], syncGroupFilter: () => {},
+  accGroupFilter: '', lastVisibleAccounts: [], syncGroupFilter: () => {}, syncStateFilter: () => {}, ACC_STATES: [], accStateFilter: '',
+  accSel: new Set(), syncAccSelBar: () => {},
   esc: x => String(x == null ? '' : x),
   remarkName: (uid, name) => name,
   rateLimitRowsHtml: () => '',

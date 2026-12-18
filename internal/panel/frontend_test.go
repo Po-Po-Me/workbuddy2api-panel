@@ -114,7 +114,7 @@ try {
 		t.Fatal(err)
 	}
 	hf.Close()
-	for _, hash := range []string{"#taskscenter", "#accounts", "#usage", "#models", "#config", "#logs", "#packages", "#modelrules"} {
+	for _, hash := range []string{"#taskscenter", "#accounts", "#usage", "#models", "#agents", "#config", "#logs", "#packages", "#modelrules"} {
 		cmd := exec.Command(node, hf.Name(), "app.js")
 		cmd.Dir = "." // 测试工作目录 = internal/panel
 		cmd.Env = append(os.Environ(), "SMOKE_HASH="+hash)
@@ -419,6 +419,7 @@ if ([escStart, escEnd, start, end].some(v => v < 0)) throw new Error('error summ
 const els = {};
 const store = { 'wb2api.errReadAt': '1700000000' };
 const ctx = { String, Math, localStorage: { getItem: k => (k in store ? store[k] : null) },
+  remarkLabel: s => s,
   $: id => (els[id] = els[id] || { innerHTML: '', textContent: '' }) };
 vm.createContext(ctx);
 vm.runInContext("'use strict';\n" + src.slice(escStart, escEnd) + src.slice(start, end) +
@@ -472,9 +473,9 @@ const fmtEnd = src.indexOf('function usStat(');
 const reqStart = src.indexOf('function requestLogText');
 const reqEnd = src.indexOf('function fmtBytes');
 if ([escStart, escEnd, fmtStart, fmtEnd, reqStart, reqEnd].some(v => v < 0)) throw new Error('request log helpers not found');
-const ctx = { Date, Number, String, Math, RegExp, isNaN };
+const ctx = { Date, Number, String, Math, RegExp, isNaN, remarkLabel: s => (s || '—') };
 vm.createContext(ctx);
-vm.runInContext("'use strict';\n" + 
+vm.runInContext("'use strict';\n" +
   src.slice(escStart, escEnd) + src.slice(fmtStart, fmtEnd) + src.slice(reqStart, reqEnd) +
   '\nthis.requestLogText=requestLogText;',
   ctx
@@ -896,6 +897,8 @@ const ctx = {
   CHART_FALLBACK_W: 760,
   BH_COLORS: ['#111', '#222', '#333'],
   overviewData: { accounts: [] },
+  remarkName: (uid, html) => html,
+  remarkText: (uid, name) => name,
   getComputedStyle: () => ({ paddingLeft: '0', paddingRight: '0' }),
   document: { getElementById: id => (id === 'bhDailyLegend' ? legendHost : host) },
   $: id => (id === 'bhDailyLegend' ? legendHost : host),
@@ -1148,6 +1151,8 @@ const ctx = {
   $: () => host,
   esc: s => String(s),
   fmtTok: n => String(n),
+  remarkName: (uid, html) => html,
+  remarkText: (uid, name) => name,
 };
 vm.createContext(ctx);
 vm.runInContext("'use strict';\n" + src.slice(start, end) +
@@ -1402,7 +1407,9 @@ const el = k => (els[k] = els[k] || { textContent: '', value: '', innerHTML: '',
 const stubs = {
   document: { activeElement: null },
   lastAccountsList: [], accRealmFilter: 'all',
-  accGroupFilter: '', lastVisibleAccounts: [], syncGroupFilter: () => {},
+  accGroupFilter: '', lastVisibleAccounts: [], syncGroupFilter: () => {}, syncStateFilter: () => {}, ACC_STATES: [], accStateFilter: '',
+  accStateOf: s => (s.auth_state || ''),
+  accSel: new Set(), syncAccSelBar: () => {},
   esc: x => String(x == null ? '' : x),
   remarkName: (uid, name) => name,
   rateLimitRowsHtml: () => '',
@@ -1488,6 +1495,79 @@ console.log('OK');`
 	}
 }
 
+// TestAppJSAccGroupFilterEmptyPoolGuard 分组筛选和鉴权状态筛选是同款回退逻辑：
+// 选中值不在新列表里就退回「全部分组」，但 5s 轮询的空快照（d.accounts || []）
+// 不能算「组消失」——否则用户选的分组会被一次空 payload 静默清掉（分组没有持久化）。
+func TestAppJSAccGroupFilterEmptyPoolGuard(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not installed; acc group filter guard test skipped")
+	}
+	script := `const fs = require('fs');
+const vm = require('vm');
+const src = fs.readFileSync(process.argv[2], 'utf8');
+const start = src.indexOf('/* syncGroupFilter 按当前账号列表');
+const end = src.indexOf('function renderAccounts(list)');
+if (start < 0 || end < 0) throw new Error('syncGroupFilter block not found');
+function make(list, filter) {
+  const sel = { value: '', innerHTML: '' };
+  const ctx = {
+    Array, String, Set,
+    esc: s => String(s),
+    setHTML: (el, html) => { el.innerHTML = html; },
+    lastAccountsList: list,
+    accGroupFilter: filter,
+    $: id => (id === 'accGroupFilter' ? sel : null),
+  };
+  vm.createContext(ctx);
+  vm.runInContext("'use strict';\n" + src.slice(start, end) +
+    '\nthis.syncGroupFilter=syncGroupFilter;', ctx);
+  return { ctx, sel };
+}
+// 1) 正常：分组还在 → 选中值保持，下拉带组内计数。
+const r = make([{ group: 'A' }, { group: 'A' }, { group: 'B' }], 'A');
+r.ctx.syncGroupFilter();
+// 2) 真消失：非空池里已经没有 A → 退回「全部分组」。
+const s = make([{ group: 'B' }], 'A');
+s.ctx.syncGroupFilter();
+// 3) 空快照：轮询偶发空 payload → 不能把选中值当陈旧值清掉。
+const e = make([], 'A');
+e.ctx.syncGroupFilter();
+process.stdout.write(JSON.stringify({
+  keepFilter: r.ctx.accGroupFilter === 'A',
+  keepOpts: r.sel.innerHTML.includes('A (2)') && r.sel.innerHTML.includes('B (1)'),
+  keepValue: r.sel.value === 'A',
+  staleReset: s.ctx.accGroupFilter === '',
+  staleValue: s.sel.value === '',
+  staleOpts: s.sel.innerHTML.includes('B (1)') && !s.sel.innerHTML.includes('A (2)'),
+  emptyKept: e.ctx.accGroupFilter === 'A',
+  emptyOptsOnly: e.sel.innerHTML === '<option value="">全部分组</option>',
+  wired: src.includes('lastAccountsList.length && accGroupFilter'),
+}));`
+	f, err := os.CreateTemp(t.TempDir(), "acc-group-guard-*.cjs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(script); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	out, err := exec.Command(node, f.Name(), "app.js").CombinedOutput()
+	if err != nil {
+		t.Fatalf("acc group guard node test failed: %v\n%s", err, out)
+	}
+	got := strings.TrimSpace(string(out))
+	for _, want := range []string{
+		`"keepFilter":true`, `"keepOpts":true`, `"keepValue":true`,
+		`"staleReset":true`, `"staleValue":true`, `"staleOpts":true`,
+		`"emptyKept":true`, `"emptyOptsOnly":true`, `"wired":true`,
+	} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("acc group guard 输出缺少 %q: %s", want, got)
+		}
+	}
+}
+
 // TestAppJSLogsMergedTabsAndCsvWiring 钉住运行日志三页签合并、旧 #events 重定向、CSV 导出绑定与折叠区块。
 func TestAppJSLogsMergedTabsAndCsvWiring(t *testing.T) {
 	htmlBytes, err := os.ReadFile("index.html")
@@ -1550,6 +1630,7 @@ const els = {
 const ctx = {
   $: id => els[id] || null,
   setHTML: (node, html) => { node.innerHTML = html; },
+  remarkLabel: s => s,
   rawEventsData: [{ id: 'ev1', model: 'gpt-4o', account: 'a1', status: 200, ok: true, time: '2026-12-05T12:00:00Z' }],
   eventRows: [{ id: 'stale-row' }],
   reqFilter: { q: '' },
@@ -1652,6 +1733,9 @@ func TestUsageChartSingleLegend(t *testing.T) {
 //
 // 同时钉住反面：其余文本字段空串仍然不下发。这条同样重要——若哪天为了修上面那个
 // 问题改成"所有空串都发"，表单里任何一个没填的框都会变成"请清空"，静默抹掉配置。
+//
+// update_proxy / update_mirror 在覆盖型名单里（issue #399：清空更新代理/镜像前缀
+// 保存后旧值仍在，因为空串被丢弃没下发；后端把空串当"直连/不设代理"）。
 func TestAppJSCollectConfigClearable(t *testing.T) {
 	node, err := exec.LookPath("node")
 	if err != nil {
@@ -1670,6 +1754,8 @@ const cfgForm = { elements: {
   user_agent: mk(''),
   prompt_file: mk(''),
   checkin_hours: mk(''),
+  update_proxy: mk(''),
+  update_mirror: mk(''),
 }};
 const ctx = {
   Date, Number, String, Math, Map, Array, Object, isNaN, URLSearchParams, Set,
@@ -1685,6 +1771,8 @@ process.stdout.write(JSON.stringify([
   has(out.prompt, 'file'), (out.prompt || {}).file,
   has(out, 'listen'),
   has(out.schedule, 'checkin_hours'),
+  has(out.update, 'proxy'), (out.update || {}).proxy,
+  has(out.update, 'mirror'), (out.update || {}).mirror,
   out.api_key
 ]));`
 	f, err := os.CreateTemp(t.TempDir(), "cfgc-*.cjs")
@@ -1699,8 +1787,8 @@ process.stdout.write(JSON.stringify([
 	if err != nil {
 		t.Fatalf("collectConfig node test failed: %v\n%s", err, out)
 	}
-	// [user_agent 已发, 其值, prompt.file 已发, 其值, listen 未发, checkin_hours 未发, api_key]
-	const want = `[true,"",true,"",false,false,"secret"]`
+	// [user_agent 已发, 其值, prompt.file 已发, 其值, listen 未发, checkin_hours 未发, update.proxy 已发, "", update.mirror 已发, "", api_key]
+	const want = `[true,"",true,"",false,false,true,"",true,"","secret"]`
 	if strings.TrimSpace(string(out)) != want {
 		t.Fatalf("collectConfig=%s want %s", strings.TrimSpace(string(out)), want)
 	}
@@ -2010,6 +2098,8 @@ const ctx = {
     querySelector: () => null,   // 无按钮桩 → applyRestToggle 取不到按钮直接返回
   }),
   esc: s => String(s == null ? '' : s),
+  remarkName: (uid, html) => html,
+  remarkText: (uid, name) => name,
   fmtTok: v => String(v == null ? 0 : v),
   pkExpiryDateTime: ms => new Date(ms).toISOString(),   // 只取前 10 位，时区口径由真函数负责
 };
@@ -2046,7 +2136,7 @@ process.stdout.write(JSON.stringify({
   note: note,
   head: cells(html2.split('<tr class="pk-group-summary"')[0]).map(c => [c[0], c[2]]),
   restHidden: (html2.match(/<tr data-exp-row="rest" hidden>/g) || []).length,
-  label: (html2.match(/data-exp-rest="\d+"[^>]*>([^<]+)</) || ['', ''])[1],
+  label: (html2.match(/data-exp-rest[^>]*>([^<]+)</) || ['', ''])[1],
 }));`
 	f, err := os.CreateTemp(t.TempDir(), "expsnap-*.cjs")
 	if err != nil {
@@ -2067,7 +2157,7 @@ process.stdout.write(JSON.stringify({
 	want := `{"rows":[["秋千易","2 天","41","21"],["秋","20 天","499","25"]],` +
 		`"when":"<D>（2 天后到期）",` +
 		`"datesOK":true,` +
-		`"note":` + strconv.Quote("2 个账号有未到期批次 · 未开启后台刷新 · 明细见「积分构成」") + `,` +
+		`"note":` + strconv.Quote("2 个可用账号有未到期批次 · 未开启后台刷新 · 明细见「积分构成」") + `,` +
 		// 收纳：只展开最近到期的 3 个（A1/A2/A3 按到期升序），其余 2 个 hidden。
 		`"head":[["A1","明天"],["A2","2 天"],["A3","3 天"]],"restHidden":2,"label":"其余 2 个账号，展开"}`
 	if strings.TrimSpace(string(out)) != want {
@@ -2075,9 +2165,8 @@ process.stdout.write(JSON.stringify({
 	}
 }
 
-// 账号备注：键取 uid 前 8 位（与 renderUsageDim 账号维度、积分扣除表的 uid 前缀同源，
-// 三个表格因此能直接 join）；有备注时备注当主标识、原昵称作浅色虚体跟随；备注来自本机
-// 输入，必须转义后才能拼进 innerHTML。
+// 账号备注：值来自服务端 overviewData.accounts[].remark（完整 uid）；有备注时备注当
+// 主标识、原昵称作浅色虚体跟随；备注是用户输入，必须转义后才能拼进 innerHTML。
 func TestAppJSRemarkName(t *testing.T) {
 	node, err := exec.LookPath("node")
 	if err != nil {
@@ -2088,26 +2177,44 @@ const vm = require('vm');
 const src = fs.readFileSync(process.argv[2], 'utf8');
 const escStart = src.indexOf('function esc(');
 const escEnd = src.indexOf('function ago(');
-const start = src.indexOf('function remarkKey(');
-const end = src.indexOf('function storeRemarks(');
+const start = src.indexOf('// 账号记录（服务端 overview 快照');
+const end = src.indexOf('/* 旧版本机备注迁移');
 if (escStart < 0 || escEnd < 0) throw new Error('esc helpers not found');
 if (start < 0 || end < 0) throw new Error('remark helpers not found');
 const ctx = { String, RegExp, Number };
 vm.createContext(ctx);
-vm.runInContext("'use strict';\n" + 
+vm.runInContext("'use strict';\n" +
   src.slice(escStart, escEnd) + src.slice(start, end) +
-  '\nconst REM = {abcdef12: "JTOL", deadbeef: "<b>x</b>"};' +
-  '\nfunction remarksAll() { return REM; }' +
-  '\nthis.remarkKey=remarkKey; this.remarkName=remarkName;',
+  '\nconst overviewData = { accounts: [ ' +
+  '{ uid: "abcdef1234567890", nickname: "张三", remark: "JTOL" }, ' +
+  '{ uid: "deadbeef00001111", remark: "<b>x</b>" }, ' +
+  '{ uid: "beef000000000002", nickname: "<i>昵称</i>" }, ' +
+  '{ uid: "beef000000000003", nickname: "   " }, ' +
+  '{ uid: "cafe000000000001", remark: "撞车A" }, ' +
+  '{ uid: "cafe000000000002", remark: "撞车B" } ] };' +
+  '\nthis.remarkName=remarkName; this.remarkText=remarkText; this.remarkLabel=remarkLabel; this.remarkSysLog=remarkSysLog;',
   ctx
 );
 process.stdout.write(JSON.stringify({
-  key: ctx.remarkKey('ABCDEF1234567890'),
-  short: ctx.remarkKey('abc'),
-  empty: ctx.remarkKey(null),
-  remarked: ctx.remarkName('abcdef12', '张三'),
-  plain: ctx.remarkName('zzzzzzzz', '张三'),
-  escaped: ctx.remarkName('deadbeef', 'n'),
+  remarked: ctx.remarkName('abcdef1234567890', '张三'),
+  byFullUID: ctx.remarkName('deadbeef00001111', 'n'),
+  plain: ctx.remarkName('zzzzzzzzzzzzzzzz', '张三'),
+  empty: ctx.remarkName(null, 'x'),
+  escaped: ctx.remarkName('deadbeef00001111', 'n'),
+  // 没写备注的账号：显示名回落到服务端昵称，而不是各页面自己拼的 uid8。
+  nickOnly: ctx.remarkName('beef000000000002', 'beef0000'),
+  nickBlank: ctx.remarkName('beef000000000003', 'beef0000'),
+  textRemarked: ctx.remarkText('abcdef1234567890', '张三'),
+  textPlain: ctx.remarkText('zzzzzzzzzzzzzzzz', '张三'),
+  textNickOnly: ctx.remarkText('beef000000000002', 'beef0000'),
+  textNickBlank: ctx.remarkText('beef000000000003', 'beef0000'),
+  labelUnique: ctx.remarkLabel('张三(abcdef12)'),
+  labelShown: ctx.remarkLabel('张三(abcdef12)', '张三'),
+  labelCollision: ctx.remarkLabel('撞车(cafe0000)'),
+  labelMissing: ctx.remarkLabel('路人(99999999)'),
+  labelNoParen: ctx.remarkLabel('—'),
+  sysLogHit: ctx.remarkSysLog('WARN: chat acct=张三(abcdef12) 429'),
+  sysLogOther: ctx.remarkSysLog('WARN: chat acct=路人(99999999) 429'),
 }));`
 	f, err := os.CreateTemp(t.TempDir(), "remark-name-*.cjs")
 	if err != nil {
@@ -2121,16 +2228,21 @@ process.stdout.write(JSON.stringify({
 	if err != nil {
 		t.Fatalf("remark name node test failed: %v\n%s", err, out)
 	}
-	const want = `{"key":"ABCDEF12","short":"abc","empty":"","remarked":"JTOL<span class=\"rm-ghost\">张三</span>","plain":"张三","escaped":"&lt;b&gt;x&lt;/b&gt;<span class=\"rm-ghost\">n</span>"}`
+	const want = `{"remarked":"JTOL<span class=\"rm-ghost\">张三</span>","byFullUID":"&lt;b&gt;x&lt;/b&gt;<span class=\"rm-ghost\">n</span>","plain":"张三","empty":"x","escaped":"&lt;b&gt;x&lt;/b&gt;<span class=\"rm-ghost\">n</span>",` +
+		`"nickOnly":"&lt;i&gt;昵称&lt;/i&gt;","nickBlank":"beef0000",` +
+		`"textRemarked":"JTOL 张三","textPlain":"张三",` +
+		`"textNickOnly":"<i>昵称</i>","textNickBlank":"beef0000",` +
+		`"labelUnique":"JTOL 张三(abcdef12)","labelShown":"JTOL 张三",` +
+		`"labelCollision":"撞车(cafe0000)","labelMissing":"路人(99999999)","labelNoParen":"—",` +
+		`"sysLogHit":"WARN: chat acct=JTOL 张三(abcdef12) 429",` +
+		`"sysLogOther":"WARN: chat acct=路人(99999999) 429"}`
 	if strings.TrimSpace(string(out)) != want {
 		t.Fatalf("remark name=%s\nwant %s", strings.TrimSpace(string(out)), want)
 	}
 }
 
-// 备注与折叠的接线齐备性：少一个 id 或漏一个 localStorage 键，表现为「按钮点了没反应」，
+// 备注与分组的接线齐备性：少一个 id 或一条接口接线，表现为「按钮点了没反应 / 保存不上」，
 // 而 Go 编译、JS 语法检查、顶层冒烟都发现不了（脚本能正常跑，只是挂不上）。
-// 本仓只取了 PR #178 的备注部分（积分到期折叠未移植：到期提醒已重做为图表式），
-// 故这里只查备注相关 id / 键 / 函数。
 func TestPanelRemarkWiring(t *testing.T) {
 	html, err := os.ReadFile("index.html")
 	if err != nil {
@@ -2149,20 +2261,28 @@ func TestPanelRemarkWiring(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, want := range []string{
+		// 旧版本机备注只用于「上传」迁移，不再作为展示真值。
 		"LS_REMARKS = 'wb2api.remarks.v1'",
-		"function remarkKey(",
 		"function remarkName(",
-		"function storeRemarks(",
-		// 行内「备注」按钮 + 分发 + 单账号过滤 + 合并保存：少任一处，行内按钮点了没反应
-		// 或保存后别的号备注被清空，而 Go 编译与 JS 语法检查都发现不了。
+		"function remarkMigrateMap(",
+		// 没写备注的账号显示服务端昵称：判定收在 remarkName / remarkText 内部，
+		// 调用点传的名字只作最后一档兜底。少掉 nicknameOf 就退回各页面各拼 uid8。
+		"function nicknameOf(",
+		"function accountOf(",
+		// 只有一列账号标识的表（限流明细 / 配额扫描 / 用量按账号）要同时看到昵称和
+		// uid，否则昵称顶掉 uid 之后定位不到是哪个号。
+		"function remarkNameWithUID(", // 行内「备注」按钮 + 分发 + 单账号过滤 + 只提交改动行：
+		// 少任一处，行内按钮点了没反应或保存后改不动。
 		`data-a="remark"`,
 		"if (a === 'remark') { openRemarks(u); return; }",
-		"rows = rows.filter(r => r.key === k);",
-		"const map = Object.assign({}, remarksAll());",
-		// 分组（issue #159）：编辑器里的分组输入 + 只提交改动行的 POST 接线。
-		// 少任一处，分组填了保存不上而界面显示成功（备注是本机的，不会跟着报错）。
+		"rows = rows.filter(r => r.uid === onlyUID);",
+		// 备注与分组都打服务端接口，按完整 uid 存。
 		`data-guid="`,
-		`'/group', { method: 'POST', body: JSON.stringify({ group }) }`,
+		`'/' + kind, { method: 'POST', body: JSON.stringify(body) }`,
+		`changed.push([uid, 'remark', { remark: v }]);`,
+		`changed.push([uid, 'group', { group: v }]);`,
+		// 服务端清空全部备注前必须先列出对象并确认，不能静默清空。
+		"const rows = ((overviewData && overviewData.accounts) || []).filter(s => s.uid && s.remark);",
 	} {
 		if !bytes.Contains(js, []byte(want)) {
 			t.Fatalf("app.js 缺少 %s", want)
@@ -2184,11 +2304,11 @@ func TestAppJSExpiryRestToggleSurvivesRerender(t *testing.T) {
 	script := `const fs = require('fs');
 const vm = require('vm');
 const src = fs.readFileSync(process.argv[2], 'utf8');
-const start = src.indexOf('// 按 restOpen 把指定 tbody 的收纳行');
-const end = src.indexOf("bindRestToggle('expBody');") + "bindRestToggle('expBody');".length;
+const start = src.indexOf('/* 到期提醒三档的收起行文案');
+const end = src.indexOf("bindGroupToggle('expBody');") + "bindGroupToggle('expBody');".length;
 if (start < 0 || end < 0) throw new Error('rest toggle block not found');
 
-// 极简 tbody 桩：只实现 applyRestToggle / bindRestToggle 用到的 querySelector(All) 与事件。
+// 极简 tbody 桩：只实现 applyGroupToggle / bindGroupToggle 用到的 querySelector(All) 与事件。
 function makeBody(n) {
   const o = {
     rows: [], btn: null, handlers: {},
@@ -2202,11 +2322,13 @@ function makeBody(n) {
 function reset(o, n) {
   o.rows = Array.from({ length: n }, () => ({ hidden: true }));
   o.btn = {
-    dataset: { expRest: String(n) },
+    dataset: { expN: String(n) },
     textContent: '其余 ' + n + ' 个账号，展开',
     attrs: { 'aria-expanded': 'false' },
     getAttribute(k) { return this.attrs[k]; },
     setAttribute(k, v) { this.attrs[k] = v; },
+    hasAttribute: k => k === 'data-exp-rest',
+    querySelector: () => null,   // 「其余账号」这档没有 data-exp-lb 子节点，文案直接写按钮
   };
 }
 const bodies = { expBody: makeBody(7) };
@@ -2214,17 +2336,17 @@ const $ = id => bodies[id] || null;
 const ctx = { $ };
 vm.createContext(ctx);
 vm.runInContext("'use strict';\n" + 'const restOpen = Object.create(null);\n' + src.slice(start, end) +
-  '\nthis.restOpen = restOpen; this.applyRestToggle = applyRestToggle;', ctx);
+  '\nthis.restOpen = restOpen; this.applyGroupToggle = applyGroupToggle;', ctx);
 
 function click(body) {
-  body.handlers.click({ target: { closest: sel => (sel === 'button[data-exp-rest]' ? body.btn : null) } });
+  body.handlers.click({ target: { closest: sel => (sel === 'button[data-exp-rest],button[data-exp-paused],button[data-exp-off]' ? body.btn : null) } });
 }
 const exp = bodies.expBody;
 click(exp);
 const opened = { hidden: exp.rows.map(r => r.hidden), aria: exp.btn.attrs['aria-expanded'], text: exp.btn.textContent };
 // 模拟 5s 轮询重建 tbody：行/按钮回到折叠默认态，渲染函数随后按 restOpen 恢复。
 reset(exp, 7);
-ctx.applyRestToggle(exp, ctx.restOpen.expBody);
+ctx.applyGroupToggle(exp, 'rest', ctx.restOpen.rest);
 const survived = { hidden: exp.rows.map(r => r.hidden), aria: exp.btn.attrs['aria-expanded'], text: exp.btn.textContent };
 click(exp);
 const collapsed = { hidden: exp.rows.map(r => r.hidden), aria: exp.btn.attrs['aria-expanded'], text: exp.btn.textContent };
@@ -2257,7 +2379,7 @@ process.stdout.write(JSON.stringify({ opened, survived, collapsed }));`
 	}
 	jsStr := string(raw)
 	for _, fn := range []struct{ name, call string }{
-		{"renderExpirySnapshot", "applyRestToggle($('expBody'), restOpen.expBody);"},
+		{"renderExpirySnapshot", "applyGroupToggle($('expBody'), 'rest', restOpen.rest);"},
 	} {
 		at := strings.Index(jsStr, "function "+fn.name+"(")
 		if at < 0 {
@@ -2352,13 +2474,16 @@ const ctx = {
   expBody: { innerHTML: '', querySelector: () => null }, expNote: { textContent: '' },
   expTotalBody: { innerHTML: '' }, expTotalNote: { textContent: '' },
   esc: s => String(s), fmtTok: n => String(n),
+  remarkName: (uid, html) => html,
+  remarkText: (uid, name) => name,
   pkExpiryDateTime: ms => new Date(ms).toISOString(),
 };
 ctx.$ = id => ctx[id];
 vm.createContext(ctx);
 // 展开态恢复另有专测；这里只断言快照/排序/兜底渲染（桩无按钮 → applyRestToggle 直接返回）。
 vm.runInContext("'use strict';\n" + 'const restOpen = Object.create(null);\n' +
-  src.slice(start, end) + '\nthis.renderExpirySnapshot=renderExpirySnapshot;', ctx);
+  src.slice(start, end) +
+  '\nthis.renderExpirySnapshot=renderExpirySnapshot;this.applyGroupToggle=applyGroupToggle;', ctx);
 const day = n => {
   const d = new Date(Date.now() + n * 86400000);
   const parts = new Intl.DateTimeFormat('en-US', {
@@ -2428,11 +2553,486 @@ process.stdout.write(JSON.stringify({
 		`"order":true`, `"hasRest":true`, `"weekSum":true`, `"dayLabel":true`, `"fallback":true`,
 		`"totRows":2`, `"totCells":8`, `"totDay3":true`, `"totDay5":true`, `"totNoRealm":true`,
 		`"mixedRows":2`, `"mixedSplit":true`, `"totNote":"2 个到期日"`,
-		`每 5 分钟后台刷新`, `2 个账号有未到期批次`,
+		`每 5 分钟后台刷新`, `2 个可用账号有未到期批次`,
 	} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("expiry snapshot 输出缺少 %q: %s", want, got)
 		}
+	}
+}
+
+// TestAppJSAccStateFilterPref 账号池的鉴权状态筛选必须接 #160 的本机偏好：
+// 首访（无偏好）仍是「全部状态」；选过「正常」后刷新能恢复；选中值在新池里不存在时
+// 退回全部并清掉偏好；5s 轮询带来的空快照不能把偏好误清（renderAccounts 会传 []）。
+func TestAppJSAccStateFilterPref(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not installed; acc state filter pref test skipped")
+	}
+	script := `const fs = require('fs');
+const vm = require('vm');
+const src = fs.readFileSync(process.argv[2], 'utf8');
+const start = src.indexOf('/* 鉴权状态筛选（issue #338）');
+const end = src.indexOf('/* syncGroupFilter 按当前账号列表');
+if (start < 0 || end < 0) throw new Error('acc state filter block not found');
+function make(pref, list) {
+  const store = pref ? { accState: pref } : {};
+  const sel = { value: '', innerHTML: '' };
+  const ctx = {
+    Array, String, JSON,
+    esc: s => String(s),
+    setHTML: (el, html) => { el.innerHTML = html; },
+    prefGet: k => store[k] || '',
+    prefSet: (k, v) => { if (v) store[k] = v; else delete store[k]; },
+    lastAccountsList: list,
+    $: id => (id === 'accStateFilter' ? sel : null),
+  };
+  vm.createContext(ctx);
+  vm.runInContext("'use strict';\n" + src.slice(start, end) +
+    '\nthis.getFilter=()=>accStateFilter;this.setFilter=v=>{accStateFilter=v};' +
+    'this.syncStateFilter=syncStateFilter;' +
+    'this.prefSet=prefSet;this.prefGet=prefGet;', ctx);
+  return { ctx, sel, store };
+}
+// 1) 恢复：偏好 ok，池里有正常/禁用两种 → 选中 ok，下拉含两项计数。
+const r = make('ok', [{ auth_state: 'ok' }, { auth_state: 'disabled' }, { auth_state: 'ok' }]);
+r.ctx.syncStateFilter();
+// 2) 陈旧偏好：偏好 reauth 但池里没有该状态 → 退回全部并删键。
+const s = make('reauth', [{ auth_state: 'ok' }]);
+s.ctx.syncStateFilter();
+// 3) 空快照：偏好 ok + 账号列表为空 → 不清偏好（轮询偶发空 payload 的守卫）。
+const e = make('ok', []);
+e.ctx.syncStateFilter();
+const emptyPref = e.store.accState;
+// 4) 清除动作：选「全部状态」= 空值 → prefSet 删键（#193 同口径）。
+e.ctx.prefSet('accState', '');
+process.stdout.write(JSON.stringify({
+  restore: r.ctx.getFilter(),
+  restoreOpts: r.sel.innerHTML.includes('正常 (2)') && r.sel.innerHTML.includes('其它禁用 (1)'),
+  restoreValue: r.sel.value,
+  staleReset: s.ctx.getFilter() === '',
+  stalePrefCleared: !s.store.accState,
+  staleValue: s.sel.value === '',
+  emptyKept: e.ctx.getFilter() === 'ok',
+  emptyPrefKept: emptyPref === "ok",
+  clearDeletes: !e.store.accState,
+  wired: src.includes("prefGet('accState')") &&
+    src.includes("prefSet('accState', accStateFilter)"),
+}));`
+	f, err := os.CreateTemp(t.TempDir(), "acc-state-pref-*.cjs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(script); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	out, err := exec.Command(node, f.Name(), "app.js").CombinedOutput()
+	if err != nil {
+		t.Fatalf("acc state pref node test failed: %v\n%s", err, out)
+	}
+	got := strings.TrimSpace(string(out))
+	for _, want := range []string{
+		`"restore":"ok"`, `"restoreOpts":true`, `"restoreValue":"ok"`,
+		`"staleReset":true`, `"stalePrefCleared":true`, `"staleValue":true`,
+		`"emptyKept":true`, `"emptyPrefKept":true`, `"clearDeletes":true`, `"wired":true`,
+	} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("acc state pref 输出缺少 %q: %s", want, got)
+		}
+	}
+}
+
+// TestAppJSExpiryThreeTiers 到期提醒分三档：可用（顶部）/ 已暂停（中间）/ 已禁用（底部）。
+//   - 已暂停：余额仍在刷新、恢复选号后积分能用，到期日是真实压力 → 计入「该日到期」合计与日均，
+//     只加标签，不弱化。
+//   - 已禁用：数据停在最后一次成功刷新、积分花不出去 → 不进合计、日均需耗留 —。
+//
+// 同时断言两档分组各自独立收起（不与「其余账号」共用状态）、顺序为可用→暂停→禁用，
+// 以及只有禁用号时可用组给出明确占位而不是整表宣称「暂无」。
+func TestAppJSExpiryThreeTiers(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not installed; expiry three tiers test skipped")
+	}
+	script := `const fs = require('fs');
+const vm = require('vm');
+const src = fs.readFileSync(process.argv[2], 'utf8');
+const start = src.indexOf('function expCSTDate');
+const end = src.indexOf('// 收纳行展开/收起');
+if (start < 0 || end < 0) throw new Error('expiry snapshot helpers not found');
+const ctx = {
+  Number, String, Array, Date, Math, JSON, PK_DAY_MS: 86400000,
+  expBody: { innerHTML: '', querySelector: () => null }, expNote: { textContent: '' },
+  expTotalBody: { innerHTML: '' }, expTotalNote: { textContent: '' },
+  esc: s => String(s), fmtTok: n => String(n),
+  remarkName: (uid, html) => html,
+  remarkText: (uid, name) => name,
+  pkExpiryDateTime: ms => new Date(ms).toISOString(),
+};
+ctx.$ = id => ctx[id];
+vm.createContext(ctx);
+vm.runInContext("'use strict';\n" + 'const restOpen = Object.create(null);\n' +
+  src.slice(start, end) +
+  '\nthis.renderExpirySnapshot=renderExpirySnapshot;this.applyGroupToggle=applyGroupToggle;', ctx);
+const day = n => {
+  const d = new Date(Date.now() + n * 86400000);
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit',
+  }).formatToParts(d);
+  const p = t => (parts.find(x => x.type === t) || {}).value;
+  return p('year') + '-' + p('month') + '-' + p('day');
+};
+ctx.renderExpirySnapshot({
+  balance_refresh_sec: 300,
+  accounts: [
+    { uid: 'u1', nickname: 'U1', credits_expiry_buckets: [{ date: day(2), remain: 100 }] },
+    { uid: 'd1', nickname: 'D1', disabled: true, credits_expiry_buckets: [{ date: day(1), remain: 500 }] },
+    { uid: 'p1', nickname: 'P1', paused: true, credits_expiry_buckets: [{ date: day(1), remain: 300 }] },
+  ],
+});
+const html = ctx.expBody.innerHTML;
+const tot = ctx.expTotalBody.innerHTML;
+// 下面还要渲「只有禁用号」的快照，两个 note 先取。
+const note = ctx.expNote.textContent, totNote = ctx.expTotalNote.textContent;
+// 只有禁用号时：可用组要给占位，禁用组仍完整展示，且不冒出暂停组。
+ctx.renderExpirySnapshot({ accounts: [
+  { uid: 'd2', nickname: 'D2', disabled: true,
+    credits_expiry_buckets: [{ date: day(1), remain: 10 }] },
+] });
+const onlyOff = ctx.expBody.innerHTML;
+// 两档分组各自独立收起：直接驱动 applyGroupToggle 检查行、aria 与文案。
+const mkRow = () => ({ hidden: false });
+function mkToggle(key) {
+  const rows = [mkRow(), mkRow()];
+  const lb = { textContent: '' };
+  const btn = {
+    dataset: { expN: '2' }, attrs: {},
+    setAttribute(k, v) { this.attrs[k] = v; },
+    getAttribute(k) { return this.attrs[k]; },
+    querySelector: sel => (sel === '[data-exp-lb]' ? lb : null),
+  };
+  const body = {
+    querySelector: sel => (sel === 'button[data-exp-' + key + ']' ? btn : null),
+    querySelectorAll: sel => (sel === 'tr[data-exp-row="' + key + '"]' ? rows : []),
+  };
+  ctx.applyGroupToggle(body, key, true);
+  const open = !rows[0].hidden && !rows[1].hidden && btn.attrs['aria-expanded'] === 'true';
+  const openText = lb.textContent;
+  ctx.applyGroupToggle(body, key, false);
+  const closed = rows[0].hidden && rows[1].hidden && btn.attrs['aria-expanded'] === 'false';
+  const closedText = lb.textContent;
+  return { open, openText, closed, closedText };
+}
+const pT = mkToggle('paused'), oT = mkToggle('off');
+process.stdout.write(JSON.stringify({
+  orderOk: html.indexOf('U1') < html.indexOf('已暂停 1 个') &&
+    html.indexOf('已暂停 1 个') < html.indexOf('另有 1 个已禁用账号'),
+  pausedGroup: html.includes('data-exp-paused'),
+  offGroup: html.includes('data-exp-off'),
+  badges: html.includes('已暂停 · 暂不消耗') && html.includes('已禁用·不可消耗'),
+  pausedHidden: (html.match(/data-exp-row="paused" hidden/g) || []).length === 1,
+  offHidden: (html.match(/data-exp-row="off" hidden/g) || []).length === 1,
+  dash: html.includes('>—<'),
+  pausedDaily: html.includes('>300<'),
+  totals: tot.includes('>100<') && tot.includes('>300<') && !tot.includes('500'),
+  totNote, note,
+  onlyPlaceholder: onlyOff.includes('可用账号暂无未来到期批次'),
+  onlyOffGroup: onlyOff.includes('data-exp-off'),
+  onlyNoPaused: !onlyOff.includes('data-exp-paused'),
+  pausedOpen: pT.open && pT.openText === '收起已暂停 2 个',
+  pausedClosed: pT.closed && pT.closedText === '已暂停 2 个（不参与选号，仍计入合计），展开',
+  offOpen: oT.open && oT.openText === '收起 2 个已禁用账号',
+  offClosed: oT.closed && oT.closedText === '另有 2 个已禁用账号（不可消耗），展开',
+}));`
+	f, err := os.CreateTemp(t.TempDir(), "expiry-tiers-*.cjs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(script); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	out, err := exec.Command(node, f.Name(), "app.js").CombinedOutput()
+	if err != nil {
+		t.Fatalf("expiry three tiers node test failed: %v\n%s", err, out)
+	}
+	got := strings.TrimSpace(string(out))
+	for _, want := range []string{
+		`"orderOk":true`, `"pausedGroup":true`, `"offGroup":true`, `"badges":true`,
+		`"pausedHidden":true`, `"offHidden":true`, `"dash":true`, `"pausedDaily":true`,
+		`"totals":true`, `"onlyPlaceholder":true`, `"onlyOffGroup":true`, `"onlyNoPaused":true`,
+		`"totNote":"2 个到期日（不含已禁用账号）"`,
+		`1 个可用账号有未到期批次`, `1 个已暂停（仍计入合计）`, `1 个已禁用（不计入合计）已单列`,
+		`"pausedOpen":true`, `"pausedClosed":true`, `"offOpen":true`, `"offClosed":true`} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("expiry three tiers 输出缺少 %q: %s", want, got)
+		}
+	}
+}
+
+// TestAppJSAccStateOf 状态下拉的归类：服务端非 ok 的 auth_state 原样用（待重登 / 上游封禁 /
+// 其它禁用 / 续期失效 / 疑似登录失效，不合并——合并后 #338 要筛的待重登/封禁号就筛不出来了），
+// ok 且暂停选号 → 「已暂停」，其余才是「正常」。
+func TestAppJSAccStateOf(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not installed; acc state of test skipped")
+	}
+	script := `const fs = require('fs'); const vm = require('vm');
+const src = fs.readFileSync(process.argv[2], 'utf8');
+const s = src.indexOf('/* accStateOf 状态下拉的归类');
+const e = src.indexOf('/* syncStateFilter 重建状态下拉');
+if (s < 0 || e < 0) throw new Error('accStateOf block not found');
+const ctx = { String };
+vm.createContext(ctx);
+vm.runInContext("'use strict';\n" + src.slice(s, e) + '\nthis.f=accStateOf;', ctx);
+const rows = [
+  { uid: 'ok', auth_state: 'ok' },
+  { uid: 'paused', auth_state: 'ok', paused: true },
+  { uid: 'off', auth_state: 'disabled', disabled: true },
+  { uid: 'reauthOff', auth_state: 'reauth', disabled: true },
+  { uid: 'restrictedOff', auth_state: 'restricted', disabled: true },
+  { uid: 'renew', auth_state: 'renew_dead' },
+  { uid: 'renewPaused', auth_state: 'renew_dead', paused: true },
+  { uid: 'sdead', auth_state: 'session_dead' },
+];
+process.stdout.write(JSON.stringify({
+  map: rows.map(r => r.uid + '=' + ctx.f(r)).join(' '),
+}));`
+	f, err := os.CreateTemp(t.TempDir(), "acc-state-of-*.cjs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(script); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	out, err := exec.Command(node, f.Name(), "app.js").CombinedOutput()
+	if err != nil {
+		t.Fatalf("acc state of node test failed: %v\n%s", err, out)
+	}
+	got := strings.TrimSpace(string(out))
+	want := `"map":"ok=ok paused=paused off=disabled reauthOff=reauth restrictedOff=restricted ` +
+		`renew=renew_dead renewPaused=renew_dead sdead=session_dead"`
+	if !strings.Contains(got, want) {
+		t.Fatalf("acc state of 输出不对: %s", got)
+	}
+}
+
+// TestAppJSAccMultiSelect 账号池多选：勾选集合按 uid 存，跨 5s 轮询重画与切筛选都保留，
+// 空快照不清、账号被移除才清掉；行高亮、表头全选态（checked / indeterminate）与选择条计数
+// 都由集合推导。
+func TestAppJSAccMultiSelect(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not installed; acc multi select test skipped")
+	}
+	script := `const fs = require('fs'); const vm = require('vm');
+const src = fs.readFileSync(process.argv[2], 'utf8');
+const s = src.indexOf('/* 多选（批量暂停 / 恢复选号）');
+const e = src.indexOf('// renderModelLocks');
+if (s < 0 || e < 0) throw new Error('accounts block not found');
+const els = {};
+const el = k => (els[k] = els[k] || { textContent: '', value: '', innerHTML: '', hidden: false,
+  checked: false, indeterminate: false, querySelectorAll: () => [] });
+const store = {};
+const ctx = {
+  String, Set, Number, Date, Math, Array, Object,
+  document: { activeElement: null },
+  prefGet: k => store[k] || '',
+  prefSet: (k, v) => { if (v) store[k] = v; else delete store[k]; },
+  esc: x => String(x == null ? '' : x),
+  remarkName: (uid, name) => name,
+  accountProxyHTML: () => '',
+  rateLimitRowsHtml: () => '',
+  disabledKind: () => null, disabledAge: () => '',
+  ago: () => '刚刚', dur: () => '12m',
+  formatTokenCount: () => '0', formatLatency: () => '-', formatRate: () => '-',
+  $: el,
+  setHTML: (node, html) => { node.innerHTML = html; },
+};
+vm.createContext(ctx);
+// lastAccountsList / accRealmFilter / accGroupFilter / lastVisibleAccounts 声明在切片起点之前，
+// 这里补一份（与 TestAppJSAccountCreditsNoProgressBar 同款）。
+vm.runInContext("'use strict';\n" +
+  "let lastAccountsList = []; let accRealmFilter = 'all'; let accGroupFilter = ''; let lastVisibleAccounts = [];\n" +
+  src.slice(s, e) +
+  '\nthis.render=renderAccounts;this.sel=accSel;this.setState=v=>{accStateFilter=v;};', ctx);
+const pool = [
+  { uid: 'a', nickname: 'A', auth_state: 'ok' },
+  { uid: 'b', nickname: 'B', auth_state: 'ok', paused: true },
+  { uid: 'c', nickname: 'C', auth_state: 'disabled', disabled: true },
+  { uid: 'd', nickname: 'D', auth_state: 'ok' },
+];
+const cnt = (html, re) => (html.match(re) || []).length;
+// 1) 初始：每行一个勾选框、无勾选、选择条隐藏。
+ctx.render(pool);
+const html0 = el('accBody').innerHTML;
+const boxes = cnt(html0, /data-acc-sel="/g);
+const barHidden0 = el('accSelBar').hidden;
+// 2) 勾两个（一个可用、一个禁用）：行高亮 + checked + 选择条计数；表头是「部分选中」。
+ctx.sel.add('a'); ctx.sel.add('c');
+ctx.render(pool);
+const html1 = el('accBody').innerHTML;
+const checked1 = cnt(html1, /data-acc-sel="[^"]+" checked/g);
+const selOn1 = cnt(html1, /sel-on/g);
+const barText1 = el('accSelCnt').textContent, barHidden1 = el('accSelBar').hidden;
+const headPartial = !el('accSelAll').checked && el('accSelAll').indeterminate;
+// 3) 5s 轮询重画：勾选态必须还在（状态只在集合里，不在 DOM 上）。
+ctx.render(pool);
+const checked2 = cnt(el('accBody').innerHTML, /data-acc-sel="[^"]+" checked/g);
+// 4) 切筛选（只看正常）：集合跨筛选保留，选择条报「当前视图」，表头仍是部分选中。
+ctx.setState('ok');
+ctx.render(pool);
+const rows3 = cnt(el('accBody').innerHTML, /data-acc-sel="/g);
+const barText3 = el('accSelCnt').textContent;
+const headPartial3 = !el('accSelAll').checked && el('accSelAll').indeterminate;
+// 5) 空快照：轮询偶发空 payload 不能把勾选当「账号没了」清掉（与 #381 同款守卫）。
+ctx.setState('');
+ctx.render([]);
+const emptyKept = [...ctx.sel].sort().join(',');
+const barTextEmpty = el('accSelCnt').textContent;
+ctx.render(pool);
+const checkedAfterEmpty = cnt(el('accBody').innerHTML, /data-acc-sel="[^"]+" checked/g);
+// 6) 账号被移除：集合里只剩还在池里的 uid。
+ctx.render(pool.filter(x => x.uid !== 'c'));
+const afterPrune = [...ctx.sel].sort().join(',');
+process.stdout.write(JSON.stringify({
+  boxes, barHidden0, checked1, selOn1, barText1, barHidden1, headPartial,
+  checked2, rows3, barText3, headPartial3, emptyKept, barTextEmpty, checkedAfterEmpty, afterPrune,
+}));`
+	f, err := os.CreateTemp(t.TempDir(), "acc-multisel-*.cjs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(script); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	out, err := exec.Command(node, f.Name(), "app.js").CombinedOutput()
+	if err != nil {
+		t.Fatalf("acc multi select node test failed: %v\n%s", err, out)
+	}
+	got := strings.TrimSpace(string(out))
+	for _, want := range []string{
+		`"boxes":4`, `"barHidden0":true`, `"checked1":2`, `"selOn1":2`,
+		`"barText1":"已选 2 个"`, `"barHidden1":false`, `"headPartial":true`,
+		`"checked2":2`, `"rows3":2`, `"barText3":"已选 2 个 · 当前视图 1"`, `"headPartial3":true`,
+		`"emptyKept":"a,c"`, `"barTextEmpty":"已选 2 个 · 当前视图 0"`,
+		`"checkedAfterEmpty":2`, `"afterPrune":"a"`,
+	} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("acc multi select 输出缺少 %q: %s", want, got)
+		}
+	}
+}
+
+// TestAppJSAccBatchPauseResume 选中批量只做暂停 / 恢复选号：目标按状态过滤（已禁用、
+// 已是目标状态的跳过）、顺序打单号接口、「只留已选」按整池算且在剩余可选为 0 时拦下。
+func TestAppJSAccBatchPauseResume(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not installed; acc batch pause/resume test skipped")
+	}
+	script := `const fs = require('fs'); const vm = require('vm');
+const src = fs.readFileSync(process.argv[2], 'utf8');
+const s = src.indexOf('/* 选中批量（只做暂停 / 恢复选号）');
+const e = src.indexOf('/* ── 模型');
+if (s < 0 || e < 0) throw new Error('sel batch block not found');
+const calls = [], toasts = [], questions = [];
+let confirmAns = true, rendered = 0;
+const handlers = {};
+const mk = id => ({ addEventListener: (t, fn) => { handlers[id + ':' + t] = fn; } });
+const els = { accSelBar: mk('accSelBar'), accSelAll: mk('accSelAll') };
+const ctx = {
+  String, Set, encodeURIComponent,
+  $: id => els[id] || null,
+  api: async p => { calls.push(p); return { ok: true }; },
+  toast: (m, k) => toasts.push((k || '') + '|' + m),
+  confirm: q => { questions.push(q); return confirmAns; },
+  loadOverview: () => {},
+  remarkText: (uid, name) => name || uid,
+  accSel: new Set(),
+  lastAccountsList: [], lastVisibleAccounts: [],
+  renderAccounts: () => { rendered++; },
+};
+vm.createContext(ctx);
+vm.runInContext("'use strict';\n" + src.slice(s, e), ctx);
+const pool = [
+  { uid: 'a', nickname: 'A', auth_state: 'ok' },
+  { uid: 'b', nickname: 'B', auth_state: 'ok', paused: true },
+  { uid: 'c', nickname: 'C', auth_state: 'disabled', disabled: true },
+  { uid: 'd', nickname: 'D', auth_state: 'ok' },
+];
+ctx.lastAccountsList = pool; ctx.lastVisibleAccounts = pool;
+const bar = handlers['accSelBar:click'];
+const btn = act => ({ target: { closest: sel => (sel === 'button[data-sact]' ? { dataset: { sact: act } } : null) } });
+(async () => {
+  // 1) 暂停：勾了可用 / 已暂停 / 已禁用三个 → 只对可用那个发请求。
+  ctx.accSel.clear(); ['a', 'b', 'c'].forEach(u => ctx.accSel.add(u));
+  calls.length = 0; toasts.length = 0; questions.length = 0;
+  await bar(btn('pause'));
+  const pauseCalls = calls.join(','), pauseToast = toasts[0] || '', pauseQ = questions[0] || '';
+  // 2) 恢复：只对已暂停的号发请求。
+  ctx.accSel.clear(); ['b', 'c'].forEach(u => ctx.accSel.add(u));
+  calls.length = 0; toasts.length = 0;
+  await bar(btn('resume'));
+  const resumeCalls = calls.join(',');
+  // 3) 只留已选：勾 a → 暂停其余「可选」的号（b 已暂停、c 已禁用都不动），确认框报剩余数。
+  ctx.accSel.clear(); ctx.accSel.add('a');
+  calls.length = 0; toasts.length = 0; questions.length = 0;
+  await bar(btn('keep'));
+  const keepCalls = calls.join(','), keepQ = questions[0] || '';
+  // 4) 只留已选但已选全是暂停/禁用 → 拦下，不发任何请求。
+  ctx.accSel.clear(); ctx.accSel.add('b');
+  calls.length = 0; toasts.length = 0; questions.length = 0;
+  await bar(btn('keep'));
+  const guardCalls = calls.length, guardToast = toasts[0] || '', guardQ = questions.length;
+  // 5) 确认框取消 → 不发请求。
+  ctx.accSel.clear(); ctx.accSel.add('a'); confirmAns = false;
+  calls.length = 0;
+  await bar(btn('pause'));
+  const cancelCalls = calls.length;
+  confirmAns = true;
+  // 6) 取消选择：清集合并重画。
+  ctx.accSel.add('d'); const before = ctx.accSel.size;
+  await bar(btn('clear'));
+  process.stdout.write(JSON.stringify({
+    pauseCalls, pauseToast, pauseQ, resumeCalls, keepCalls, keepQ,
+    guardCalls, guardToast, guardQ, cancelCalls,
+    cleared: before === 2 && ctx.accSel.size === 0 && rendered > 0,
+  }));
+})();`
+	f, err := os.CreateTemp(t.TempDir(), "acc-batch-*.cjs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(script); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	out, err := exec.Command(node, f.Name(), "app.js").CombinedOutput()
+	if err != nil {
+		t.Fatalf("acc batch node test failed: %v\n%s", err, out)
+	}
+	got := strings.TrimSpace(string(out))
+	for _, want := range []string{
+		`"pauseCalls":"accounts/a/pause"`,
+		`"pauseToast":"ok|批量暂停选号：成功 1 个"`,
+		`对已选 3 个账号执行「暂停选号」？`,
+		`其中 2 个已是目标状态或已禁用，会跳过。`,
+		`"resumeCalls":"accounts/b/resume"`,
+		`"keepCalls":"accounts/d/pause"`,
+		`将暂停其余 1 个账号，池内只剩 1 个账号参与选号。`,
+		`"guardCalls":0`, `"guardQ":0`, `"cancelCalls":0`, `"cleared":true`,
+	} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("acc batch 输出缺少 %q: %s", want, got)
+		}
+	}
+	if !strings.Contains(got, `"guardToast":"err|`) {
+		t.Fatalf("acc batch 缺少数为零时的拦截提示: %s", got)
 	}
 }
 
@@ -2761,4 +3361,91 @@ func stripJSCommentsAndStrings(src string) string {
 		}
 	}
 	return b.String()
+}
+
+// TestAppJSThemeThreeState 主题按钮三态（跟随系统 → 浅色 → 深色 → 跟随系统）：
+// 每次点击都翻可见外观；回到「跟随系统」必须删键（不是写 auto）；系统深浅色切换要经
+// MediaQueryList 的 change 才生效（window 的 change 收不到，原来那行是残留）。
+func TestAppJSThemeThreeState(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not installed; theme test skipped")
+	}
+	script := `const fs = require('fs'), vm = require('vm');
+const src = fs.readFileSync(process.argv[2], 'utf8');
+const s = src.indexOf('/* ── 主题'), e = src.indexOf('/* ── 手机抽屉导航');
+if (s < 0 || e < 0) throw new Error('theme block not found');
+const slice = src.slice(s, e);
+function mk(store, sysLight) {
+  const els = {
+    icoTheme: { innerHTML: '' },
+    btnTheme: { title: '', attrs: {}, setAttribute(k, v) { this.attrs[k] = v; } },
+  };
+  const ctx = {
+    localStorage: {
+      getItem: k => (Object.prototype.hasOwnProperty.call(store, k) ? store[k] : null),
+      setItem: (k, v) => { store[k] = String(v); },
+      removeItem: k => { delete store[k]; },
+    },
+    document: { documentElement: { dataset: {} } },
+    $: id => els[id],
+    matchMedia: q => ({ matches: q.indexOf('light') >= 0 ? sysLight : !sysLight, addEventListener: (t, cb) => { if (t === 'change') ctx.mqCb = cb; } }),
+    mqCb: null,
+  };
+  vm.createContext(ctx);
+  vm.runInContext("'use strict';const LS_THEME = 'wb2api.theme';let theme = localStorage.getItem(LS_THEME) || 'auto';" + slice +
+    "\nthis.themeNow=()=>theme;", ctx);
+  return { ctx, els, store };
+}
+const out = {};
+// A) 系统浅色 + 无偏好：首屏浅色；点一下 → 深色（存键）；再点 → 跟随系统（删键）
+const a = mk({}, true);
+out.a0 = a.ctx.document.documentElement.dataset.theme;
+out.a0title = a.els.btnTheme.title;
+a.els.btnTheme.onclick();
+out.a1 = a.ctx.document.documentElement.dataset.theme;
+out.a1theme = a.ctx.themeNow();
+out.a1store = a.store['wb2api.theme'] || '';
+a.els.btnTheme.onclick();
+out.a2 = a.ctx.document.documentElement.dataset.theme;
+out.a2theme = a.ctx.themeNow();
+out.a2key = !('wb2api.theme' in a.store);
+// B) 系统深色：auto(深) → 浅(显式) → 深(显式) → auto(深，删键)
+const b = mk({}, false);
+out.b0 = b.ctx.document.documentElement.dataset.theme;
+b.els.btnTheme.onclick(); out.b1 = b.ctx.themeNow() + '/' + b.ctx.document.documentElement.dataset.theme;
+b.els.btnTheme.onclick(); out.b2 = b.ctx.themeNow() + '/' + b.ctx.document.documentElement.dataset.theme;
+b.els.btnTheme.onclick(); out.b3 = b.ctx.themeNow() + '/' + b.ctx.document.documentElement.dataset.theme + '/' + !('wb2api.theme' in b.store);
+out.b3title = b.els.btnTheme.title;
+// C) auto 下经 MediaQueryList 监听跟随；显式锁定后不跟（回调存在但不动主题）
+const d = mk({}, false);
+d.els.btnTheme.onclick(); // → 显式浅色
+if (d.ctx.mqCb) d.ctx.mqCb();
+out.dLocked = d.ctx.themeNow() + '/' + d.ctx.document.documentElement.dataset.theme;
+process.stdout.write(JSON.stringify(out));`
+	f, err := os.CreateTemp(t.TempDir(), "theme-*.cjs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(script); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	out, err := exec.Command(node, f.Name(), "app.js").CombinedOutput()
+	if err != nil {
+		t.Fatalf("theme node test failed: %v\n%s", err, out)
+	}
+	got := strings.TrimSpace(string(out))
+	for _, want := range []string{
+		`"a0":"light"`, `跟随系统（当前：浅色）`,
+		`"a1":"dark"`, `"a1theme":"dark"`, `"a1store":"dark"`,
+		`"a2":"light"`, `"a2theme":"auto"`, `"a2key":true`,
+		`"b0":"dark"`, `"b1":"light/light"`, `"b2":"dark/dark"`, `"b3":"auto/dark/true"`,
+		`当前：跟随系统（当前：深色）`,
+		`"dLocked":"light/light"`,
+	} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("theme 输出缺少 %q: %s", want, got)
+		}
+	}
 }

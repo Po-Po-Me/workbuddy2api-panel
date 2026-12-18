@@ -127,6 +127,22 @@ func main() {
 		}
 	}
 
+	// 升级后新增的配置项在旧 config.json 里是看不见的（运行时已按默认值生效，
+	// 但用户翻文件不知道有这个开关，issue #341）。只补缺的键，已有值不动。
+	if loadedFrom != "" {
+		if added, ferr := FillMissingConfigKeys(loadedFrom); ferr != nil {
+			log.Printf("[config] 补齐新配置项失败（不影响运行）：%v", ferr)
+		} else if len(added) > 0 {
+			// 补齐数量可能几十个，整行打出来没人看：只列前 8 个，其余在文件里。
+			show, suffix := added, ""
+			if len(show) > 8 {
+				show, suffix = show[:8], " …"
+			}
+			log.Printf("[config] config.json 已补齐 %d 个新配置项（值取默认）：%s%s",
+				len(added), strings.Join(show, ", "), suffix)
+		}
+	}
+
 	auths, err := auth.LoadDir(cfg.AuthDir)
 	if err != nil {
 		log.Fatalf("load auths: %v", err)
@@ -152,16 +168,20 @@ func main() {
 	p.SetBreaker(cfg.Pool.BreakerThreshold, cfg.BreakerCooldownDur, cfg.BreakerCooldownMaxD)
 	p.SetMaxInFlight(cfg.Pool.MaxInFlight)
 	p.SetMaxInFlightGlobal(cfg.Pool.MaxInFlightGlobal) // global 域 WAF 风控分档（P1-1）
+	p.SetDispatchGate(cfg.MinDispatchIntervalDur, cfg.MinDispatchJitterDur, cfg.DispatchMaxWaitDur)
 	p.SetDegrade(cfg.Pool.DegradeThreshold, cfg.DegradeCooldownDur, cfg.DegradeCooldownMaxD)
 	p.SetSoftRateMax(cfg.SoftRateMaxDur)                 // 软冷却指数退避封顶（soft_rate_max，默认 2h）
 	p.SetCostExploreInterval(cfg.CostExploreIntervalDur) // costTier 探索窗口（issue #136，默认 30m；0 关停）
 	p.SetBalanceWindow(cfg.BalanceWindowDur)             // 窗口用量调度（issue #112，默认 1h；0 关停）
+	p.SetDailyCreditLimit(cfg.Pool.DailyCreditLimit)     // 每账号每日积分预算（0 = 关闭）
 	p.SetCreditFloor(cfg.Pool.CreditFloor)               // 积分保底（默认 0 = 关闭）
 	p.SetCreditFloorMaxRate(cfg.Pool.CreditFloorMaxRate) // 保底兜底的目录倍率上限（0 = 严格模式）
 	p.SetWeights(cfg.Pool.IdleWeightPerHour, cfg.Pool.IdleWeightMax)
 	p.SetModelQuotaSkipPercent(cfg.Pool.ModelQuotaSkipPercent) // 模型 24h 窗口已用百分比阈值（0 = 关闭）
 	p.SetReserveCredits(*cfg.Pool.ReserveCredits)              // 保留积分：余额低于阈值停止接单（0 = 关闭，缺省 10）
+	p.SetReserveCreditsSoft(cfg.Pool.ReserveCreditsSoft)       // 保留积分软线：只停新会话（0 = 关闭）
 	p.SetReserveCreditsByRealm(cfg.Pool.ReserveCreditsByRealm)
+	p.SetReserveCreditsByUID(cfg.Pool.ReserveCreditsByUID) // 账号级覆盖（#68）：空表 = 不启用
 	p.SetPreferExpiring(cfg.Pool.PreferExpiring, cfg.ExpiringSoonDur)
 	p.SetAccountPriority(cfg.Pool.AccountPriority) // 账号优先级/占比（issue #62）：空表 = 不启用
 	p.SetAccountShare(cfg.Pool.AccountShare)
@@ -197,6 +217,10 @@ func main() {
 	}
 
 	up := upstream.New()
+
+	// 账号级出站节拍：do() 每次出站前按 uid 预约间隔（pool 的 DispatchWait）。
+	// 方法值读的是 Pool 当前快照，热重载不需要重新赋值。
+	up.BeforeDispatch = p.DispatchWait
 
 	// 出站 ClientHello 指纹档位：默认 node（复刻官方 Node/OpenSSL 的 JA3/JA4）。
 	// 配 go 才退回 crypto/tls 原生形态——唯一用途是指纹导致握手异常时紧急回滚。
@@ -252,6 +276,8 @@ func main() {
 	}
 	// 聊天 SSE 流中空闲上限（S3 空闲监控读取）。
 	up.IdleTimeout = time.Duration(cfg.Upstream.IdleTimeoutSeconds) * time.Second
+	// 按模型/档位覆盖空闲上限（键 "model" 或 "model|effort"）。
+	up.SetModelIdleTimeouts(cfg.ModelIdleTimeoutDurations())
 	// 连接池按凭据隔离：默认开（nil = 开）。关掉即回落单池，见 upstream.connPool。
 	connPoolOn := cfg.Upstream.ConnPoolPerCredential == nil || *cfg.Upstream.ConnPoolPerCredential
 	up.ConfigureConnPool(connPoolOn, cfg.Upstream.ConnPoolMaxIdentities, cfg.Upstream.ConnPoolIdleSeconds)
@@ -267,6 +293,7 @@ func main() {
 	up.ProxyPool = proxies
 	up.SanitizeFingerprints.Store(cfg.Features.SanitizeBlacklistFingerprints)
 	up.SanitizeBrandScope.Store(cfg.Features.SanitizeBrandScope)
+	upstream.SetRedact(cfg.Features.RedactEnabled, cfg.Features.RedactWords, cfg.Features.RedactAllow)
 	up.KeepRecentRounds.Store(int64(cfg.Prompt.KeepRecentRounds))
 	// 思考档位策略（thinking 节）：启动装载，面板保存配置时经 saveConfig 热更新。
 	up.SetEffortPolicy(effortPolicyOf(cfg))
@@ -288,6 +315,9 @@ func main() {
 		} else {
 			log.Printf("指纹脱敏已启用；品牌词规则作用于所有消息角色（features.sanitize_brand_scope=all）")
 		}
+	}
+	if cfg.Features.RedactEnabled {
+		log.Printf("出站 prompt 双向脱敏已启用（features.redact_enabled）：自定义脱敏词 %d 个（原值只在内存中）", len(cfg.Features.RedactWords))
 	}
 	// 出站 UA 与归属头（issue #42 + 上游同步）：
 	// UserAgent 非空则完全覆盖；ClientVersion/CliVersion 缺省对齐官方形态；
@@ -372,6 +402,8 @@ func main() {
 		AccountSpreadMinGapSeconds: cfg.Schedule.AccountSpreadMinGapSeconds,
 		// 启动补跑去重：与 state.json 同目录，重启多次只在当天补一轮。
 		RunStampFile: filepath.Join(filepath.Dir(cfg.StateFile), "task-runs.json"),
+		// 积分到期提醒去重记账：与 state.json 同目录，重启不重发当天已发过的。
+		CreditReminderFile: filepath.Join(filepath.Dir(cfg.StateFile), "credit-reminders.json"),
 	})
 	// 扫描周期：0 = 关闭（开关关着时也不启动）。热改走同一入口。
 	if cfg.Pool.QuotaScanEnabled {
@@ -453,6 +485,7 @@ func main() {
 		TTSEnabled:            cfg.Features.TTSEnabled,
 		ASREnabled:            cfg.Features.ASREnabled,
 		NarrationOff:          !cfg.Features.NarrationEnabled,
+		WebSearchOff:          !cfg.Features.HostedWebSearchEnabled,
 		LoginBindOff:          !cfg.Features.LoginBindProxy,
 		WatermarkStripEnabled: cfg.Features.WatermarkStripEnabled,
 		ThreeDEnabled:         cfg.Features.ThreeDEnabled,
@@ -465,6 +498,10 @@ func main() {
 		ModelAliases:     livecfg.NormalizeModelAliases(cfg.Models.Aliases),
 		// 裸名域偏好（issue #320）：默认空 = 裸名固定走 cn（现状零变化）。
 		BareRealm: cfg.Models.BareRealm,
+		// 模型路由（models.routes，对齐上游 #20）：默认空 = 不路由。
+		ModelRoutes: cfg.Models.Routes,
+		// 统计层模型别名归并（默认关）：开关字段本身热生效，见下面 SetAliasMerge。
+		MergeAliasesInUsage: cfg.Models.MergeAliasesInUsage,
 		// 入站 IP 黑名单（security.ip_blacklist，issue #244）：命中即在入口 403。
 		IPBlacklist: livecfg.NormalizeIPBlacklist(cfg.Security.IPBlacklist),
 		// 模型降级路由表（pool.model_fallback）：6004 限流时同账号改用等价模型。
@@ -483,6 +520,25 @@ func main() {
 	rec.Start()
 	defer rec.Stop()
 	log.Printf("[usage] 逐请求用量记录已启用: %s (%s)", usagePath, rec.Describe())
+
+	// 统计层模型别名归并（models.merge_aliases_in_usage，默认关）：聚合时才读快照，
+	// 所以开关与 aliases 的改动都热生效。只做一跳——表里 A→B、B→C 时报表显示 B
+	// （别名表本身是一跳语义，不做传递闭包，免得报表链路和路由链路口径分叉）。
+	rec.SetAliasMerge(func(realm, model string) string {
+		s := live.Load()
+		if !s.MergeAliasesInUsage || s.ModelAliases == nil {
+			return ""
+		}
+		k := strings.ToLower(strings.TrimSpace(model))
+		dst, ok := s.ModelAliases[realm+":"+k]
+		if !ok {
+			if dst, ok = s.ModelAliases[k]; !ok {
+				return ""
+			}
+		}
+		_, bare := upstream.SplitRealmPrefix(dst)
+		return bare
+	})
 
 	// 模型限流映射 tracker：面板与网关共用**同一个实例**——面板改完策略，网关下一次判定
 	// 就按新策略走；两边各建一个会出现「面板说已超额、请求照样放行」。
@@ -554,10 +610,17 @@ func main() {
 		RedisMode:        redisMode,
 		StickyCount:      sessCount,
 		RescueToday:      server.RescueToday,
-		Version:          appVersion,
-		Updater:          updateManager,
-		PollIntervalSec:  cfg.Panel.PollIntervalSec,
-		Live:             live,
+		// 一键解除 11140 连坐暂停（gate 在 gateway Handler 里，面板只拿闭包）。
+		ReleaseRestriction: func() map[string]string {
+			if gw == nil {
+				return nil
+			}
+			return gw.ReleaseRestriction()
+		},
+		Version:         appVersion,
+		Updater:         updateManager,
+		PollIntervalSec: cfg.Panel.PollIntervalSec,
+		Live:            live,
 		// 模型上限探测数据（scripts/probe_max_tokens.py --panel-out 写入）：
 		// 与 state 文件同目录，缺省 data/output_probes.json。
 		ProbeFile:  stateSibling(cfg.StateFile, "output_probes.json"),
@@ -659,6 +722,8 @@ func main() {
 		ModelsAllowed: cfg.Models.Allowed,
 		// 模型映射原始条目（issue #30）；同上，运行期以 livecfg 快照为准。
 		ModelsAliases: cfg.Models.Aliases,
+		// 模型路由原始条目（models.routes）；同上，运行期以 livecfg 快照为准。
+		ModelsRoutes: cfg.Models.Routes,
 		// 入站 IP 黑名单原始条目（security.ip_blacklist，issue #244）；同上。
 		IPBlacklist:    cfg.Security.IPBlacklist,
 		AdminEnabled:   cfg.Admin.Enabled,
@@ -672,9 +737,13 @@ func main() {
 		CacheLowRate:     cfg.Budget.CacheLowRate,
 		// 入站请求体 OOM 护栏 + 11140 连坐暂停（两处都只在启动时读，改完需重启）。
 		MaxPayloadBytes: cfg.Server.MaxPayloadBytes,
+		// 大请求体图片整形（默认关闭；WB2A_SHAPE_MAX_BYTES 开启）。
+		Shape:           server.ShapeOptionsFromEnv(),
 		RestrictionHold: time.Duration(cfg.Upstream.RestrictionHoldSeconds) * time.Second,
 		// 等上游首帧期间的 SSE 注释帧间隔（server.head_keepalive，缺省 1.5s）。
 		HeadKeepalive: cfg.HeadKeepaliveDur,
+		// 伪流式：先聚合再合成 SSE，流内断流/空完成可换号（server.pseudo_stream，缺省关）。
+		PseudoStream: cfg.Server.PseudoStream,
 		// 6020/6021 渠道排队：网关内先等一轮（features.busy_retry / busy_wait_seconds）。
 		BusyRetry:   cfg.Features.BusyRetry,
 		BusyWaitMax: time.Duration(cfg.Features.BusyWaitSeconds) * time.Second,
@@ -687,8 +756,23 @@ func main() {
 	modelLimits.Start(ctx)
 	proxyCtx, stopProxies := context.WithCancel(ctx)
 	proxyDone := make(chan struct{})
-	// 周期探测的 goroutine 在下面的预热段里起（issue #330：必须先 CheckAll 再 Run）。
 	defer func() { stopProxies(); <-proxyDone }()
+	// 首轮探测起在所有会经代理的启动路径之前（issue #340）：重启后此刻一个 healthy 都没有，
+	// 而 warm、billing 启动刷新、真实入站都赶在这次探测之前——billing 刷 WARN、入站 503。
+	// 屏障本身在 proxypool 的选号处（route 会等这一轮），这里只保证「探测在跑」这个标记
+	// 早于排程起手；周期探测必须等 CheckAll 回来才起（issue #330：Run 第一轮会把 attemptedAt
+	// 为零的节点置 checking，而 Probe 撞上 checking 直接返回 nil，CheckAll 因此瞬间返回）。
+	// warm 也挂在这一轮之后：倍率只在 FetchModels/FetchGlobalModelInfos 成功时填充，重启后
+	// 到首次访问模型目录之前 ModelRate 恒返回空串，积分兜底在这段空窗期形同虚设（实测
+	// 重启 2 分钟后 97 分的账号打收费模型归零）。异步执行，失败仅记日志。
+	go func() {
+		defer close(proxyDone)
+		probeCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+		proxies.CheckAll(probeCtx)
+		cancel()
+		go warmModelRates(ctx, up, p)
+		proxies.Run(proxyCtx)
+	}()
 	updateManager.SetRestart(stop)
 	go updateManager.Run(ctx)
 	// 账号目录热重载（issue #199）：外部同步进来的 auths/*.json 不必重启进程即可入池，
@@ -729,7 +813,9 @@ func main() {
 		ForTicks:         cfg.Alerting.ForTicks,
 		ClearTicks:       cfg.Alerting.ClearTicks,
 		SendResolve:      cfg.Alerting.SendResolve,
-	}, alertSource{pool: p, h: gw})
+		PoolPctThreshold: cfg.Alerting.PoolPctThreshold,
+		PoolPctModels:    cfg.Alerting.PoolPctModels,
+	}, alertSource{pool: p, h: gw, modelLimits: modelLimits})
 	// 认证债务审计：5 分钟一次，状态变化才打日志/推送。重登、封禁、RT 失效倒计时
 	// 都从这里出，不再要求运维盯面板。
 	go authAudit(ctx, p, mon)
@@ -737,6 +823,8 @@ func main() {
 		go mon.Run(ctx)
 		// 排程轮次结果汇总的推送出口（告警 webhook 同一条管道；未启用则只落面板日志）。
 		pn.SetNotifier(mon.Notify)
+		// 积分到期提醒复用同一条 webhook（未启用告警时这里不注入，只剩进程日志）。
+		sch.SetNotifier(mon.Notify)
 		log.Printf("alerting: webhook on, every %ds", cfg.Alerting.IntervalSeconds)
 		// 上游目录改版监控也走这条管道（未启用告警时只写日志，见下方 watchdog 段）。
 		if cfg.Watchdog.Enabled {
@@ -748,29 +836,6 @@ func main() {
 		go gw.WatchCatalog(ctx, time.Duration(cfg.Watchdog.IntervalSeconds)*time.Second, nil)
 		log.Printf("watchdog: 上游目录监控开（未配置 alerting，仅写日志），每 %ds", cfg.Watchdog.IntervalSeconds)
 	}
-
-	// 启动即预热模型积分倍率表：倍率只在 FetchModels/FetchGlobalModelInfos 成功时
-	// 填充（两者均懒触发），重启后到首次 /v1/models 或面板模型页被访问之前，
-	// ModelRate 恒返回空串——积分保底的目录兜底在这段空窗期内形同虚设，触底号
-	// 会被当成「收费未知」放行并打穿（实测：重启后 2 分钟，97 分的账号打收费
-	// 模型归零；倍率表当时尚未建立）。
-	// 异步执行：不阻塞监听启动；失败仅记日志（下一轮懒触发或本轮重试仍可补上）。
-	// 先等一轮代理探测再预热（issue #317）：节点的健康状况要探测过才有，重启后此刻
-	// 一个 healthy 都没有，经代理的预热请求必然拿到 "no healthy proxy available"，
-	// 日志看起来像线路坏了、实际上只是还没探。有上限、仍是异步（监听已在此之前 bind）。
-	go func() {
-		defer close(proxyDone)
-		probeCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
-		proxies.CheckAll(probeCtx)
-		cancel()
-		// 周期探测在首轮之后才起（issue #330）：Run 的第一轮会把 attemptedAt 为零的
-		// 节点全部立刻派给 probe worker 并置 checking，而 Probe 撞上 checking 是直接
-		// 返回 nil（「已在探测」当成成功）——CheckAll 因此瞬间返回，预热仍会在探测
-		// 完成前跑，重启时那条 "no healthy proxy available" 的假 WARN 照样出现。
-		// 反过来放就没事：CheckAll 已把每个节点探完，Run 起手时没有 due 的节点。
-		go warmModelRates(ctx, up, p)
-		proxies.Run(proxyCtx)
-	}()
 
 	// 诊断用：WB2API_PPROF=127.0.0.1:6060 时另起一个只跑 pprof 的监听。
 	// 默认不开启（不设环境变量就完全没有这个监听），供「并发一高就降速」这类
@@ -1117,6 +1182,7 @@ func saveConfig(raw []byte, path string, live *livecfg.Holder, p *pool.Pool, up 
 		TTSEnabled:            newCfg.Features.TTSEnabled,
 		ASREnabled:            newCfg.Features.ASREnabled,
 		NarrationOff:          !newCfg.Features.NarrationEnabled,
+		WebSearchOff:          !newCfg.Features.HostedWebSearchEnabled,
 		LoginBindOff:          !newCfg.Features.LoginBindProxy,
 		WatermarkStripEnabled: newCfg.Features.WatermarkStripEnabled,
 		ThreeDEnabled:         newCfg.Features.ThreeDEnabled,
@@ -1129,6 +1195,10 @@ func saveConfig(raw []byte, path string, live *livecfg.Holder, p *pool.Pool, up 
 		ModelAliases:     livecfg.NormalizeModelAliases(newCfg.Models.Aliases),
 		// 裸名域偏好热生效（issue #320）：面板保存即重建快照。
 		BareRealm: newCfg.Models.BareRealm,
+		// 模型路由热生效：面板保存即重建快照。
+		ModelRoutes: newCfg.Models.Routes,
+		// 统计层模型别名归并开关（聚合时读快照，保存即生效）。
+		MergeAliasesInUsage: newCfg.Models.MergeAliasesInUsage,
 		// 入站 IP 黑名单（issue #244）：面板保存即热生效。
 		IPBlacklist: livecfg.NormalizeIPBlacklist(newCfg.Security.IPBlacklist),
 		// 思考档位策略镜像：与 up.SetEffortPolicy 同批热更新，面板立即回显新生效值。
@@ -1144,6 +1214,7 @@ func saveConfig(raw []byte, path string, live *livecfg.Holder, p *pool.Pool, up 
 		up.ProxyPool.SetExitLookup(newCfg.Features.ProxyExitLookup)
 	}
 	up.SanitizeBrandScope.Store(newCfg.Features.SanitizeBrandScope)
+	upstream.SetRedact(newCfg.Features.RedactEnabled, newCfg.Features.RedactWords, newCfg.Features.RedactAllow)
 	up.KeepRecentRounds.Store(int64(newCfg.Prompt.KeepRecentRounds))
 	// 3D 临时凭证热生效：面板保存后整体替换手工凭证表（内容不进日志）。
 	// 自动签发开关（three_d_auto_token）只在启动时装配，面板改了它要重启才生效。
@@ -1160,14 +1231,17 @@ func saveConfig(raw []byte, path string, live *livecfg.Holder, p *pool.Pool, up 
 	p.SetBreaker(newCfg.Pool.BreakerThreshold, newCfg.BreakerCooldownDur, newCfg.BreakerCooldownMaxD)
 	p.SetMaxInFlight(newCfg.Pool.MaxInFlight)
 	p.SetMaxInFlightGlobal(newCfg.Pool.MaxInFlightGlobal)
+	p.SetDispatchGate(newCfg.MinDispatchIntervalDur, newCfg.MinDispatchJitterDur, newCfg.DispatchMaxWaitDur)
 	p.SetDegrade(newCfg.Pool.DegradeThreshold, newCfg.DegradeCooldownDur, newCfg.DegradeCooldownMaxD)
 	p.SetSoftRateMax(newCfg.SoftRateMaxDur)
 	p.SetCostExploreInterval(newCfg.CostExploreIntervalDur) // costTier 探索窗口热生效（0 关停）
 	p.SetBalanceWindow(newCfg.BalanceWindowDur)             // 窗口用量调度热生效（0 关停）
+	p.SetDailyCreditLimit(newCfg.Pool.DailyCreditLimit)     // 每日预算热生效（0 = 关闭）
 	// 主动配额扫描周期热生效：0 = 关闭。开关本身要重启（要建/销毁状态机），
 	// 周期与批量只改节流，随时可改。
 	if newCfg.Pool.QuotaScanEnabled {
-		sch.SetQuotaScanInterval(time.Duration(newCfg.Pool.QuotaScanIntervalMinutes) * time.Minute)
+		sch.SetQuotaScanParams(time.Duration(newCfg.Pool.QuotaScanIntervalMinutes)*time.Minute,
+			newCfg.Pool.QuotaScanBatch, newCfg.Pool.QuotaScanMaxFails)
 	}
 	p.SetCreditFloor(newCfg.Pool.CreditFloor)               // 积分保底热生效（0 = 关闭）
 	p.SetCreditFloorMaxRate(newCfg.Pool.CreditFloorMaxRate) // 保底倍率上限热生效（0 = 严格模式）
@@ -1177,7 +1251,9 @@ func saveConfig(raw []byte, path string, live *livecfg.Holder, p *pool.Pool, up 
 	sch.SetKeepaliveRefreshWindow(newCfg.KeepaliveRefreshWindowDur)
 	p.SetModelQuotaSkipPercent(newCfg.Pool.ModelQuotaSkipPercent) // 窗口百分比阈值热生效（0 = 关闭）
 	p.SetReserveCredits(*newCfg.Pool.ReserveCredits)              // 保留积分热生效（0 = 关闭，缺省 10）
+	p.SetReserveCreditsSoft(newCfg.Pool.ReserveCreditsSoft)       // 软线热生效（0 = 关闭）
 	p.SetReserveCreditsByRealm(newCfg.Pool.ReserveCreditsByRealm) // 按域覆盖热生效（issue #147）
+	p.SetReserveCreditsByUID(newCfg.Pool.ReserveCreditsByUID)     // 账号级覆盖热生效（#68）
 	p.SetAccountPriority(newCfg.Pool.AccountPriority)             // 账号优先级/占比热生效（issue #62）
 	p.SetAccountShare(newCfg.Pool.AccountShare)
 	p.SetStrategy(newCfg.Pool.SelectionStrategy) // 选号策略热生效
@@ -1221,8 +1297,14 @@ func applyCNChatBase(up *upstream.Client, cfg *Config) {
 	if cfg.CN.ChatBase != "" {
 		up.ChatBaseCN = cfg.CN.ChatBase
 	}
+	if len(cfg.CN.BillingFallback) > 0 {
+		up.BillingFallbackCN = cfg.CN.BillingFallback
+	}
 	if cfg.CN.BillingBase != "" {
 		up.BillingBaseCN = cfg.CN.BillingBase
+		// 运维显式指定了 billing base（自建/反代）时关掉换域：备用域是官方站点，
+		// 不能让用户的 token 被发到没被选中的主机上。放在 fallback 之后，后者被覆盖。
+		up.BillingFallbackCN = nil
 	}
 }
 
@@ -1243,6 +1325,7 @@ func restartRequiredFields(current, next *Config) []string {
 	changed("upstream.timeout_seconds", current.Upstream.TimeoutSeconds, next.Upstream.TimeoutSeconds)
 	changed("upstream.header_timeout_seconds", current.Upstream.HeaderTimeoutSeconds, next.Upstream.HeaderTimeoutSeconds)
 	changed("upstream.idle_timeout_seconds", current.Upstream.IdleTimeoutSeconds, next.Upstream.IdleTimeoutSeconds)
+	changed("upstream.model_idle_timeout_seconds", current.Upstream.ModelIdleTimeoutSeconds, next.Upstream.ModelIdleTimeoutSeconds)
 	changed("upstream.user_agent", current.Upstream.UserAgent, next.Upstream.UserAgent)
 	changed("upstream.client_version", current.Upstream.ClientVersion, next.Upstream.ClientVersion)
 	changed("upstream.cli_version", current.Upstream.CliVersion, next.Upstream.CliVersion)
@@ -1251,9 +1334,11 @@ func restartRequiredFields(current, next *Config) []string {
 	changed("upstream.device_token_file", current.Upstream.DeviceTokenFile, next.Upstream.DeviceTokenFile)
 	changed("upstream.passthrough_ip", current.Upstream.PassthroughIP, next.Upstream.PassthroughIP)
 	changed("features.three_d_auto_token", current.Features.ThreeDAutoToken, next.Features.ThreeDAutoToken)
-	// cn.chat_base / cn.billing_base 同样只在装配期写进上游 client（请求路径并发读取，不做热改）。
+	// cn.chat_base / cn.billing_base / cn.billing_fallback 同样只在装配期写进上游
+	// client（请求路径并发读取，不做热改）。
 	changed("cn.chat_base", current.CN.ChatBase, next.CN.ChatBase)
 	changed("cn.billing_base", current.CN.BillingBase, next.CN.BillingBase)
+	changed("cn.billing_fallback", fmt.Sprint(current.CN.BillingFallback), fmt.Sprint(next.CN.BillingFallback))
 	changed("global.enabled", current.Global.Enabled, next.Global.Enabled)
 	changed("global.chat_base", current.Global.ChatBase, next.Global.ChatBase)
 	changed("global.billing_base", current.Global.BillingBase, next.Global.BillingBase)
@@ -1268,6 +1353,12 @@ func restartRequiredFields(current, next *Config) []string {
 	// 这两项只在装配期读取（session.New / NewHandler），热更新不会生效，必须提示重启。
 	changed("session_sticky.history_depth", current.SessionSticky.HistoryDepth, next.SessionSticky.HistoryDepth)
 	changed("session_sticky.max_messages", current.SessionSticky.MaxMessages, next.SessionSticky.MaxMessages)
+	// 主动配额扫描开关只在启动装配期读（建/销毁状态机与扫描循环），面板改完必须重启。
+	// 周期/条数/阈值是热生效的，不列进来。不列这一项的表现是：面板说「已保存并立即生效」，
+	// 实际扫描没起、也没有任何提示。
+	changed("pool.quota_scan_enabled", current.Pool.QuotaScanEnabled, next.Pool.QuotaScanEnabled)
+	// 模型白名单与开关同形：只在装配期注入 scheduler（没有热改入口），改完要重启。
+	changed("pool.quota_scan_models", current.Pool.QuotaScanModels, next.Pool.QuotaScanModels)
 	changed("admin", current.Admin, next.Admin)
 	changed("metrics", current.Metrics, next.Metrics)
 	changed("alerting", current.Alerting, next.Alerting)
